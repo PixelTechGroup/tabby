@@ -1,4 +1,3 @@
-import * as fs from 'mz/fs'
 import * as crypto from 'crypto'
 import * as os from 'os'
 import colors from 'ansi-colors'
@@ -20,10 +19,10 @@ import { X11Socket } from './x11'
 import { supportedAlgorithms } from '../algorithms'
 import { requestShellPTY, SSHShellChannelOptions } from './shellChannel'
 import * as russh from 'russh'
-import { selectNextAuthMethod, updateAuthPlanAfterFailure } from './authMethodSelection'
-import { describeAgentAuthFailure, probeAgentSocket, selectAgentSocket } from './bitwardenAgent'
-
-const WINDOWS_OPENSSH_AGENT_PIPE = '\\\\.\\pipe\\openssh-ssh-agent'
+import { selectNextAuthMethod, skipRemainingAgentMethods, updateAuthPlanAfterFailure } from './authMethodSelection'
+import { describeAgentAuthFailure, selectAgent, type AgentPlatform, type AgentSelectionResult } from './sshAgent'
+import { createAgentSelectionCache } from './agentSession'
+import { connectAgentForwarding } from './agentForwarding'
 
 export interface Prompt {
     prompt: string
@@ -131,6 +130,8 @@ export class SSHSession {
     private knownHosts: SSHKnownHostsService
     private privateKeyImporters: AutoPrivateKeyLocator[]
     private previouslyDisconnected = false
+    private agentSelectionCache = createAgentSelectionCache(() => this.resolveAgentSelection())
+    private agentDiagnosticsReported = false
 
     constructor (
         private injector: Injector,
@@ -166,10 +167,11 @@ export class SSHSession {
     async init (): Promise<void> {
         this.allAuthMethods = [{ type: 'none' }]
         if (!this.profile.options.auth || this.profile.options.auth === 'agent') {
-            const spec = await this.getAgentConnectionSpec()
-            if (!spec) {
-                // getAgentConnectionSpec() already emitted a detailed reason.
+            const selection = (await this.ensureAgentSelection()).selection
+            if (!selection) {
+                // ensureAgentSelection() already emitted the discovery diagnostics.
             } else {
+                const spec = selection.spec
                 // If user configured specific private keys, try to load their corresponding
                 // .pub files and use them first for agent-identity authentication
                 if (this.profile.options.privateKeys.length) {
@@ -206,7 +208,7 @@ export class SSHSession {
                 this.allAuthMethods.push({
                     type: 'agent',
                     ...spec,
-                })
+                } as AuthMethod)
             }
         }
 
@@ -264,6 +266,13 @@ export class SSHSession {
             this.allAuthMethods.push({ type: 'prompt-password' })
         }
         this.allAuthMethods.push({ type: 'hostbased' })
+
+        // Pin the agent endpoint before authentication when forwarding is
+        // enabled, even for password/private-key logins. The remote may open a
+        // forwarding channel later, after the provider set has changed.
+        if (this.profile.options.agentForward) {
+            await this.ensureAgentSelection()
+        }
     }
 
     private async populateStoredPasswordsForResolvedUsername (): Promise<void> {
@@ -298,85 +307,64 @@ export class SSHSession {
         }
     }
 
-    private async getAgentConnectionSpec (): Promise<russh.AgentConnectionSpec|null> {
-        if (this.hostApp.platform === Platform.Windows) {
-            if (this.config.store.ssh.agentType === 'auto') {
-                let pipeExists = false
-                try {
-                    await fs.stat(WINDOWS_OPENSSH_AGENT_PIPE)
-                    pipeExists = true
-                } catch (e) {
-                    if (e.code === 'EBUSY') {
-                        pipeExists = true
-                    }
-                }
+    private platformKind (): AgentPlatform {
+        switch (this.hostApp.platform) {
+            case Platform.Windows: return 'windows'
+            case Platform.Linux: return 'linux'
+            case Platform.macOS: return 'darwin'
+            default: return 'other'
+        }
+    }
 
-                if (pipeExists) {
-                    return {
-                        kind: 'named-pipe',
-                        path: WINDOWS_OPENSSH_AGENT_PIPE,
-                    }
-                } else if (russh.isPageantRunning()) {
-                    return {
-                        kind: 'pageant',
-                    }
-                } else {
-                    this.emitServiceMessage(colors.bgYellow.yellow.black(' ! ') + ` Agent auth selected, but no running Agent process is found`)
-                }
-            } else if (this.config.store.ssh.agentType === 'pageant') {
-                return {
-                    kind: 'pageant',
-                }
-            } else {
-                return {
-                    kind: 'named-pipe',
-                    path: this.config.store.ssh.agentPath || WINDOWS_OPENSSH_AGENT_PIPE,
-                }
-            }
-        } else {
-            // Explicit configuration wins, then an SSH_AUTH_SOCK that actually
-            // accepts connections, then a live Bitwarden agent (native before
-            // sandboxed installs). A socket file whose listener is gone is
-            // treated as absent rather than selected and failing later.
-            const selectedAgent = await selectAgentSocket({
-                configuredPath: (this.config.store.ssh.agentPath ?? '').trim(),
-                envPath: (process.env.SSH_AUTH_SOCK ?? '').trim(),
-                homeDir: os.homedir(),
-                isLinux: this.hostApp.platform === Platform.Linux,
-            }, probeAgentSocket)
+    private resolveAgentSelection (): Promise<AgentSelectionResult> {
+        return selectAgent({
+            platform: this.platformKind(),
+            agentType: this.config.store.ssh.agentType,
+            agentPath: this.config.store.ssh.agentPath,
+            envPath: process.env.SSH_AUTH_SOCK,
+            homeDir: os.homedir(),
+            isPageantRunning: () => russh.isPageantRunning(),
+        })
+    }
 
-            if (!selectedAgent) {
-                this.emitServiceMessage(colors.bgYellow.yellow.black(' ! ') + ' Agent auth selected, but SSH_AUTH_SOCK is not set')
-                return null
-            }
+    private async ensureAgentSelection (): Promise<AgentSelectionResult> {
+        const result = await this.agentSelectionCache.get()
+        if (!this.agentDiagnosticsReported) {
+            this.agentDiagnosticsReported = true
+            this.reportAgentSelection(result)
+        }
+        return result
+    }
 
-            const agentSocketPath = selectedAgent.path
-
-            if (selectedAgent.source === 'bitwarden') {
-                this.emitServiceMessage(`Using detected Bitwarden SSH agent at ${agentSocketPath}`)
-            }
-
-            // Skip filesystem checks for abstract namespace sockets.
-            if (!agentSocketPath.startsWith('@')) {
-                try {
-                    const stat = await fs.stat(agentSocketPath)
-                    if (!stat.isSocket()) {
-                        this.emitServiceMessage(colors.bgYellow.yellow.black(' ! ') + ` Agent socket path is not a Unix socket: ${agentSocketPath}`)
-                        return null
-                    }
-                } catch (e) {
-                    // eslint-disable-next-line @typescript-eslint/no-base-to-string
-                    this.emitServiceMessage(colors.bgYellow.yellow.black(' ! ') + ` Could not access agent socket ${agentSocketPath}: ${e}`)
-                    return null
-                }
-            }
-
-            return {
-                kind: 'unix-socket',
-                path: agentSocketPath,
+    private reportAgentSelection (result: AgentSelectionResult): void {
+        for (const diagnostic of result.diagnostics) {
+            const label = diagnostic.provider === 'onepassword'
+                ? '1Password'
+                : diagnostic.provider === 'bitwarden' ? 'Bitwarden' : 'system'
+            const endpoint = diagnostic.endpoint ? ` at ${diagnostic.endpoint}` : ''
+            if (diagnostic.category === 'selected') {
+                this.emitServiceMessage(`Using ${label} SSH agent${endpoint}`)
+            } else if (diagnostic.category === 'ambiguous') {
+                this.emitServiceMessage(
+                    colors.bgYellow.yellow.black(' ! ') +
+                    ` Stopped SSH agent discovery at ${label} endpoint${endpoint}: ${diagnostic.detail}`,
+                )
+            } else if (diagnostic.category === 'unsupported') {
+                this.emitServiceMessage(
+                    colors.bgYellow.yellow.black(' ! ') +
+                    ` SSH agent endpoint${endpoint} was not verified (${diagnostic.detail})`,
+                )
+            } else if (diagnostic.category !== 'skipped') {
+                this.emitServiceMessage(
+                    `SSH agent endpoint${endpoint} is not usable (${diagnostic.category}: ${diagnostic.detail})`,
+                )
             }
         }
-        return null
+        if (!result.selection) {
+            this.emitServiceMessage(
+                colors.bgYellow.yellow.black(' ! ') + ' No usable SSH agent endpoint was found',
+            )
+        }
     }
 
     async openSFTP (): Promise<SFTPSession> {
@@ -587,28 +575,33 @@ export class SSHSession {
         })
 
         this.ssh.agentChannelOpen$.subscribe(async newChannel => {
-            if (!(this.ssh instanceof russh.AuthenticatedSSHClient)) {
-                throw new Error('Cannot open agent channel before auth')
+            try {
+                if (!(this.ssh instanceof russh.AuthenticatedSSHClient)) {
+                    throw new Error('Cannot open agent channel before auth')
+                }
+
+                const channel = await this.ssh.activateChannel(newChannel)
+
+                if (!this.profile.options.agentForward) {
+                    this.logger.warn('Rejecting unsolicited agent channel: agent forwarding is disabled')
+                    await channel.close().catch(() => undefined)
+                    return
+                }
+
+                const selection = (await this.ensureAgentSelection()).selection
+                if (!selection) {
+                    await channel.close().catch(() => undefined)
+                    return
+                }
+
+                await connectAgentForwarding(
+                    () => russh.SSHAgentStream.connect(selection.spec),
+                    channel,
+                    { warn: message => this.logger.warn(message) },
+                )
+            } catch (e) {
+                this.logger.warn(`Could not handle a forwarded agent channel: ${e}`)
             }
-
-            const channel = await this.ssh.activateChannel(newChannel)
-
-            if (!this.profile.options.agentForward) {
-                this.logger.warn('Rejecting unsolicited agent channel: agent forwarding is disabled')
-                await channel.close()
-                return
-            }
-
-            const spec = await this.getAgentConnectionSpec()
-            if (!spec) {
-                await channel.close()
-                return
-            }
-
-            const agent = await russh.SSHAgentStream.connect(spec)
-            channel.data$.subscribe(data => agent.write(data))
-            agent.data$.subscribe(data => channel.write(data), undefined, () => channel.close())
-            channel.closed$.subscribe(() => agent.close())
         })
     }
 
@@ -817,6 +810,14 @@ export class SSHSession {
                     updateAuthPlan(result)
                 } catch (e) {
                     this.emitServiceMessage(colors.bgYellow.yellow.black(' ! ') + ` ${describeAgentAuthFailure(method, e, method.publicKey?.fingerprint())}`)
+                    // A throwing agent attempt is not proof that another key in
+                    // the same agent would succeed. Do not fall through to the
+                    // unrestricted agent method and risk a second signing
+                    // attempt after a denial or cancellation.
+                    remainingMethods = skipRemainingAgentMethods(
+                        remainingMethods,
+                        remaining => remaining.type === 'agent',
+                    )
                     continue
                 }
             }
@@ -887,6 +888,8 @@ export class SSHSession {
 
     async destroy (): Promise<void> {
         this.logger.info('Destroying')
+        this.agentSelectionCache.clear()
+        this.agentDiagnosticsReported = false
         this.willDestroy.next()
         this.willDestroy.complete()
         this.serviceMessage.complete()

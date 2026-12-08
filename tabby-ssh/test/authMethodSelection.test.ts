@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { selectNextAuthMethod, updateAuthPlanAfterFailure } from '../src/session/authMethodSelection.ts'
+import { selectNextAuthMethod, skipRemainingAgentMethods, updateAuthPlanAfterFailure } from '../src/session/authMethodSelection.ts'
 
 interface Method {
     type: 'keyboard-interactive'|'password'|'publickey'
@@ -104,4 +104,22 @@ test('tries everything when the server advertises no methods at all', () => {
     )
 
     assert.equal(method?.type, 'publickey')
+})
+
+test('does not retry any queued agent method after a signing exception', () => {
+    interface AgentMethod {
+        type: 'agent'|'password'
+        name?: string
+    }
+
+    const remaining: AgentMethod[] = [
+        { type: 'agent', name: 'identity-specific' },
+        { type: 'agent', name: 'unrestricted' },
+        { type: 'password' },
+    ]
+
+    const next = skipRemainingAgentMethods(remaining, method => method.type === 'agent')
+
+    assert.deepEqual(next, [{ type: 'password' }])
+    assert.equal(next.some(method => method.type === 'agent'), false)
 })

@@ -28,7 +28,7 @@ A maintained fork of [Tabby](https://github.com/Eugeny/tabby), the highly config
 | --- | --- | --- |
 | Config sync | Tabby Web only | Any compatible sync server, including a self-hosted Tabby Sync instance |
 | Sync transport | Server URL accepted as entered | **HTTPS enforced**: `http://` URLs are rejected, so the auth token is never sent in the clear |
-| SSH agent socket | `SSH_AUTH_SOCK` only | Optional **agent socket path** setting, plus automatic **Bitwarden SSH agent** detection on Linux |
+| SSH agent socket | `SSH_AUTH_SOCK` only | Optional **agent socket path** setting, automatic **1Password → Bitwarden → system** discovery, and a non-signing readiness check |
 | Linux input (IBus etc.) | Punctuation keys are deferred to the input method on all Linux desktops, which drops them where no IME commit follows | Deferral applies **only when Fcitx is detected** |
 | Analytics | On by default, sent to upstream's Mixpanel | **Removed entirely** |
 | Crash reporting | Reports sent to upstream's Sentry account | **Removed entirely** |
@@ -63,14 +63,22 @@ Notes:
 
 # SSH agent handling
 
-Agent authentication resolves the agent socket in this order:
+Agent authentication resolves the agent endpoint in this order:
 
-1. **SSH agent socket path**, set in **Settings → SSH** (macOS and Linux). Leave empty for auto-detect.
-2. The `SSH_AUTH_SOCK` environment variable, when that socket accepts connections.
-3. On Linux, the **Bitwarden SSH agent**, when its agent is running. The native `~/.bitwarden-ssh-agent.sock` is checked first, then the Flatpak and Snap install locations.
-4. The original `SSH_AUTH_SOCK` when it did not accept a connection, if there is no working alternative. This is kept only so agent authentication failures name the endpoint that was tried; it is never preferred over a live agent.
+1. **SSH agent socket path**, set in **Settings → SSH** (macOS and Linux). A non-empty value is authoritative: it is used even if it is stale or unreachable, and discovery never falls back to another provider.
+2. On Linux and macOS, the **1Password SSH agent**. Linux uses the documented `~/.1password/agent.sock`; the Flatpak and Snap builds do not provide an SSH agent. macOS checks the sandboxed group-container socket and the documented compatibility symlink.
+3. The **Bitwarden SSH agent**. Linux checks native `~/.bitwarden-ssh-agent.sock`, then the Flatpak and Snap locations. macOS checks the native and App Store sockets.
+4. The `SSH_AUTH_SOCK` environment variable, when it answers a readiness request.
 
-A socket file left behind by an agent that has exited is ignored, so a stale `SSH_AUTH_SOCK` or an old Bitwarden install cannot shadow a working agent. Detection also covers GUI launchers that do not pass `SSH_AUTH_SOCK` on at all. Probing only checks that a socket accepts a connection: it sends no agent requests and does not prove that authentication will succeed, which the SSH handshake still decides. When auto-detection selects a Bitwarden agent, the session log reports the socket path that was used.
+Readiness is verified with the standard, non-signing `SSH_AGENTC_REQUEST_IDENTITIES` request. A valid empty identity list is a working agent and does not cause fallback. Connecting is not enough: a stale socket file with no listener is skipped. A refused or malformed agent response stops discovery instead of trying another provider, because it may reflect an authorization gate. A locked agent may answer with an empty list and still prompt when it signs.
+
+Discovery runs once per SSH session. The selected endpoint is reused for identity-specific authentication, unrestricted agent authentication, and every forwarded channel. If it fails later, that session fails; it does not switch providers. Starting or stopping an agent affects new sessions only.
+
+On Windows, automatic mode checks the shared `\\.\pipe\openssh-ssh-agent` endpoint and can use Pageant only when that pipe is unavailable. The shared pipe does not reveal which product owns it, so it is reported as a system/OpenSSH-compatible endpoint rather than as 1Password or Bitwarden. Explicit Pageant and pipe settings are preserved.
+
+Agent forwarding exposes every identity offered by the selected provider to the remote host, not just the identity used to log in. Enable it only for hosts you trust. Pinning an endpoint is not cryptographic proof of the provider's identity: another process that takes over the same socket or pipe cannot be distinguished by the standard protocol.
+
+Provider-specific settings and a reorderable priority list are not implemented yet; this build uses the fixed order above.
 
 # Features inherited from Tabby
 

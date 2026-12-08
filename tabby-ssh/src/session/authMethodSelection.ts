@@ -44,3 +44,15 @@ export function updateAuthPlanAfterFailure<T> (
         allowedMethods: updatedAllowedMethods,
     }
 }
+
+/**
+ * A throwing agent attempt (denial, cancellation-like error, or other signing
+ * failure) must not be followed by another queued agent method, because that
+ * would issue a second signing request through the pinned endpoint.
+ */
+export function skipRemainingAgentMethods<T> (
+    remainingMethods: readonly T[],
+    isAgentMethod: (method: T) => boolean,
+): T[] {
+    return remainingMethods.filter(method => !isAgentMethod(method))
+}
